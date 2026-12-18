@@ -556,7 +556,8 @@ def locate_skill(name: str, local_category_name: Optional[str], roots):
     (project > local > create_dir > external, shadowed copies logged), same-tier collision refusal,
     same-root identical-copy ranking, quarantine gate, not-found listing. ``(error_json, skill_dir,
     skill_md)``; skill_md set iff no error."""
-    from agent.skill_utils import AMBIGUOUS_SKILL_PREFIX, TIER_PROJECT, pick_skill_candidate, skill_candidate_rank
+    from agent.skill_utils import (AMBIGUOUS_SKILL_PREFIX, TIER_PROJECT, external_root_ordinal,
+                                   pick_skill_candidate, skill_candidate_rank)
     all_dirs = [d for _t, d in roots]
     if not all_dirs:
         return _fail(
@@ -565,8 +566,10 @@ def locate_skill(name: str, local_category_name: Optional[str], roots):
     tier_of = {d: t for t, d in roots}
     if len(candidates) > 1:
         owned = [(c, _owning_search_dir(c[1], all_dirs)) for c in candidates]
+        ext_ord = {root: external_root_ordinal(root) for _, root in owned}
         won, contenders = pick_skill_candidate([
-            (tier_of[root], str(root), skill_candidate_rank(c[1], root), c[1]) for c, root in owned])
+            (tier_of[root], str(root), skill_candidate_rank(c[1], root), c[1], ext_ord[root])
+            for c, root in owned])
         if won is not None:
             if dropped := [str(smd) for i, (_sd, smd) in enumerate(candidates) if i != won]:
                 logger.info("Skill '%s' resolved to %s by precedence (project > local > create_dir > "
@@ -579,6 +582,13 @@ def locate_skill(name: str, local_category_name: Optional[str], roots):
         paths = [str(smd) for _, smd in candidates]
         # A root-level copy's path IS the bare name, so it can't disambiguate itself.
         load_names = sorted({_owned_relative(sd, smd, all_dirs) for sd, smd in candidates} - {name})
+        if load_names:
+            hint = ("Pass the exact relative path instead of the bare name, or rename one of the "
+                    "colliding skills so each name is unique.")
+        else:
+            roots_involved = sorted({str(_owning_search_dir(smd, all_dirs)) for _, smd in candidates})
+            hint = ("Both copies sit at the same relative path, so no relative path tells them apart; "
+                    f"the roots are: {', '.join(roots_involved)}. Rename or remove one copy.")
         logger.warning("Skill name collision for '%s': %d candidates — %s", name, len(candidates), "; ".join(paths))
         return _fail(
             f"{AMBIGUOUS_SKILL_PREFIX}'{name}': "
@@ -586,8 +596,7 @@ def locate_skill(name: str, local_category_name: Optional[str], roots):
             + f"{len(candidates)} different skills share this name in the same skills directory tier; "
             "refusing to guess.",
             matches=paths, load_names=load_names,
-            hint="Pass the exact relative path instead of the bare name, or rename one of the "
-            "colliding skills so each name is unique."), None, None
+            hint=hint), None, None
     skill_dir, skill_md = candidates[0] if candidates else (None, None)
     # Quarantine gate: a project-tier skill with a dangerous scan verdict must not
     # load even by explicit name (same chokepoint the index and skills_list use).

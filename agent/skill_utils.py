@@ -27,6 +27,9 @@ DIST_SWAP_DIR = ".hermes-dist"
 
 EXCLUDED_SKILL_DIRS = frozenset((
     ".git", ".github", ".hub", ".archive", ".curator_backups", ".locks", DIST_SWAP_DIR,
+    # hermes-powerkit's archive of de-duplicated skill trees (".dupes/<timestamp>/"): an
+    # archive, never a live skill, and it sits inside the skills root it backs up.
+    ".dupes",
     ".venv", "venv", "node_modules", "site-packages", "__pycache__",
     ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 ))
@@ -449,17 +452,57 @@ def skill_candidate_rank(skill_md, root) -> tuple[bool, int]:
     return (skill_md.name != "SKILL.md", len(skill_md.relative_to(root).parts))
 
 
+def external_root_ordinal(root) -> Optional[int]:
+    """Position of *root* in ``skills.external_dirs`` (0 = listed first), or None when *root* is
+    not an external dir. Only that tier has a user-given order to settle a tie with."""
+    if root is None:
+        return None
+    try:
+        cand = Path(root)
+        cand_resolved = cand.resolve()
+    except OSError:
+        return None
+    for i, d in enumerate(get_external_skills_dirs()):
+        try:
+            if Path(d) == cand or Path(d).resolve() == cand_resolved:
+                return i
+        except OSError:
+            continue
+    return None
+
+
 def pick_skill_candidate(candidates) -> tuple[Optional[int], list[int]]:
-    """Winner index among one identifier's ``(tier, root, rank, skill_md)`` candidates, plus the
-    winning tier's contender indexes. The lowest tier wins; inside it a lone candidate wins, identical
-    copies under one root resolve to the strictly best ``rank``, anything else is ambiguous (None)."""
+    """Winner index among one identifier's ``(tier, root, rank, skill_md[, external_ordinal])``
+    candidates, plus the winning tier's contender indexes. The lowest tier wins. Inside it:
+
+    * identical copies across roots are the same skill — resolving is identity, not a guess, so
+      the earliest ``skills.external_dirs`` entry wins (path order when the roots have no order);
+    * two different skills in two explicitly ordered external dirs resolve to the earlier entry;
+    * a lone candidate wins; identical copies under one root resolve to the strictly best ``rank``;
+    * anything else (same-root duplicates, or roots with no explicit order) is ambiguous (None).
+
+    ``external_ordinal`` (the 5th item) is optional: absent or None means the root has no order.
+    """
     top = min(c[0] for c in candidates)
     contenders = [i for i, c in enumerate(candidates) if c[0] == top]
-    if len(contenders) > 1 and len({candidates[i][1] for i in contenders}) == 1 and provably_same_skill(
-            [candidates[i][3] for i in contenders]):
-        ranked = sorted(contenders, key=lambda i: candidates[i][2])
-        if candidates[ranked[0]][2] != candidates[ranked[1]][2]:
-            return ranked[0], contenders
+
+    def ordinal(i):
+        c = candidates[i]
+        return c[4] if len(c) > 4 else None
+
+    if len(contenders) > 1:
+        roots = {candidates[i][1] for i in contenders}
+        same = provably_same_skill([candidates[i][3] for i in contenders])
+        if len(roots) > 1 and same:
+            if all(ordinal(i) is not None for i in contenders):
+                return min(contenders, key=ordinal), contenders
+            return min(contenders, key=lambda i: (str(candidates[i][1]), candidates[i][2])), contenders
+        if len(roots) == 1 and same:
+            ranked = sorted(contenders, key=lambda i: candidates[i][2])
+            if candidates[ranked[0]][2] != candidates[ranked[1]][2]:
+                return ranked[0], contenders
+        if len(roots) == len(contenders) and all(ordinal(i) is not None for i in contenders):
+            return min(contenders, key=ordinal), contenders
     return (contenders[0] if len(contenders) == 1 else None), contenders
 
 
@@ -484,9 +527,13 @@ def resolve_skill_catalog(entries: list[dict[str, Any]]) -> list[dict[str, Any]]
         for alias in {str(e["name"]), skill_dir.name, e["relative_path"]}:
             owners.setdefault(alias, []).append(i)
     winner: dict[str, Optional[int]] = {}
+    # External roots are ordered by skills.external_dirs; the ordinal lets pick_skill_candidate
+    # resolve a same-name tie inside the external tier (identical copy, or earlier entry wins).
+    ordinals = {j: external_root_ordinal(e.get("root")) for j, e in enumerate(out)}
     for alias, idxs in owners.items():
         won, _ = pick_skill_candidate([
-            (out[j]["tier"], str(out[j]["root"]), skill_candidate_rank(out[j]["path"], out[j]["root"]), out[j]["path"])
+            (out[j]["tier"], str(out[j]["root"]), skill_candidate_rank(out[j]["path"], out[j]["root"]),
+             out[j]["path"], ordinals[j])
             for j in idxs])
         winner[alias] = None if won is None else idxs[won]
     for i, e in enumerate(out):

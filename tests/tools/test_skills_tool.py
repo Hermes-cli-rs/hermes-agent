@@ -993,9 +993,9 @@ class TestSkillViewCollisionDetection:
         assert Path(result["path"]).parts == ("legacy", "research.md")
 
 
-    def test_two_externals_same_name_also_refuse(self, tmp_path):
-        """Collision detection is symmetric — two external dirs with
-        same-name skills also trigger the refusal."""
+    def test_two_externals_same_name_resolve_by_list_order(self, tmp_path):
+        """Two external dirs with a same-name skill follow skills.external_dirs order: the
+        earlier entry wins. Only ties with no explicit order stay refused."""
         local_dir = tmp_path / "local"
         ext_a = tmp_path / "ext_a"
         ext_b = tmp_path / "ext_b"
@@ -1008,12 +1008,11 @@ class TestSkillViewCollisionDetection:
 
         p1, p2 = self._patch_dirs(local_dir, [ext_a, ext_b])
         with p1, p2:
-            raw = skill_view("pr")
+            skills_tool_module._SKILLS_CACHE.clear()
+            result = json.loads(skill_view("pr"))
 
-        result = json.loads(raw)
-        assert result["success"] is False
-        assert "Ambiguous" in result["error"]
-        assert len(result["matches"]) == 2
+        assert result["success"] is True, result
+        assert "EXT_A VERSION" in result["content"]
 
 
 class TestSameRootDuplicationResolves:
@@ -1134,3 +1133,84 @@ class TestTrustWarningSymlinkAware:
             self._log("sym", root / "sym" / "SKILL.md", [root], root)
 
         assert "outside the trusted" in caplog.text, caplog.text
+
+
+class TestExternalDirOrderTiebreak:
+    """``skills.external_dirs`` is an ordered list: inside the external tier an identical copy
+    resolves to the earliest entry, and two different skills in two listed dirs resolve to the
+    earlier entry. A tie with no order (one root) still refuses."""
+
+    def _patch(self, local_dir, external_dirs):
+        return (
+            patch("tools.skills_tool.SKILLS_DIR", local_dir),
+            patch("agent.skill_utils.get_external_skills_dirs", return_value=list(external_dirs)),
+        )
+
+    def test_earlier_external_dir_wins_and_reversing_flips_it(self, tmp_path):
+        local = tmp_path / "local"
+        local.mkdir()
+        a, b = tmp_path / "a", tmp_path / "b"
+        _make_skill(a, "dup", body="A VERSION")
+        _make_skill(b, "dup", body="B VERSION")
+
+        p1, p2 = self._patch(local, [a, b])
+        with p1, p2:
+            skills_tool_module._SKILLS_CACHE.clear()
+            first = json.loads(skill_view("dup"))
+        assert first["success"] is True, first
+        assert "A VERSION" in first["content"]
+
+        p1, p2 = self._patch(local, [b, a])
+        with p1, p2:
+            skills_tool_module._SKILLS_CACHE.clear()
+            second = json.loads(skill_view("dup"))
+        assert second["success"] is True, second
+        assert "B VERSION" in second["content"]
+
+    def test_identical_copies_in_two_external_dirs_resolve(self, tmp_path):
+        local = tmp_path / "local"
+        local.mkdir()
+        a, b = tmp_path / "a", tmp_path / "b"
+        _make_skill(a, "dup", body="SAME BODY")
+        _make_skill(b, "dup", body="SAME BODY")
+
+        p1, p2 = self._patch(local, [a, b])
+        with p1, p2:
+            skills_tool_module._SKILLS_CACHE.clear()
+            result = json.loads(skill_view("dup"))
+        assert result["success"] is True, result
+        assert "SAME BODY" in result["content"]
+
+    def test_same_root_duplicate_with_no_order_still_ambiguous(self, tmp_path):
+        local = tmp_path / "local"
+        local.mkdir()
+        _make_skill(local, "dup", category="cat-a", body="A")
+        _make_skill(local, "dup", category="cat-b", body="B")
+
+        p1, p2 = self._patch(local, [])
+        with p1, p2:
+            skills_tool_module._SKILLS_CACHE.clear()
+            result = json.loads(skill_view("dup"))
+        assert result["success"] is False
+        assert "Ambiguous" in result["error"]
+
+    def test_root_level_duplicate_hint_does_not_offer_a_dead_end_path(self, tmp_path):
+        """Root-level copies in two roots with no order share their relative path, so the
+        'pass the exact relative path' remedy cannot work: the hint must say where the copies
+        are instead."""
+        from tools.skills_tool import locate_skill
+        from agent.skill_utils import TIER_LOCAL, TIER_PROJECT
+        local = tmp_path / "local"
+        local.mkdir()
+        pa, pb = tmp_path / "proj-a" / "skills", tmp_path / "proj-b" / "skills"
+        _make_skill(pa, "dup", body="A")
+        _make_skill(pb, "dup", body="B")
+
+        payload, skill_dir, skill_md = locate_skill(
+            "dup", None, [(TIER_PROJECT, pa), (TIER_PROJECT, pb), (TIER_LOCAL, local)])
+        result = json.loads(payload)
+        assert skill_dir is None and skill_md is None
+        assert result["success"] is False
+        assert result["load_names"] == []
+        assert "exact relative path" not in result["hint"]
+        assert str(pa) in result["hint"] and str(pb) in result["hint"]

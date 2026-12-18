@@ -490,3 +490,85 @@ class TestBOMToleranceSiblingSites:
         assert fm is not None
         assert fm.get("name") == "bp"
 
+
+# ---------------------------------------------------------------------------
+# Same-tier ties inside skills.external_dirs: identical copies resolve, the
+# earlier listed dir wins a tie, and the .dupes archive is never a live skill.
+# ---------------------------------------------------------------------------
+
+def _skill_md(root, rel, body):
+    p = root / rel / "SKILL.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(f"---\nname: {rel.rsplit('/', 1)[-1]}\ndescription: d.\n---\n{body}\n", encoding="utf-8")
+    return p
+
+
+def _cand(tier, root, md, ordinal=None):
+    c = (tier, str(root), (False, 2), md)
+    return c + (ordinal,) if ordinal is not None else c
+
+
+def test_pick_skill_candidate_identical_copies_across_roots_resolve(tmp_path):
+    from agent.skill_utils import TIER_EXTERNAL, pick_skill_candidate
+    a = _skill_md(tmp_path / "a", "dup", "SAME")
+    b = _skill_md(tmp_path / "b", "dup", "SAME")
+    won, _ = pick_skill_candidate([
+        _cand(TIER_EXTERNAL, tmp_path / "a", a, 0),
+        _cand(TIER_EXTERNAL, tmp_path / "b", b, 1),
+    ])
+    assert won == 0
+
+
+def test_pick_skill_candidate_earlier_external_dir_wins_and_reversing_flips_it(tmp_path):
+    from agent.skill_utils import TIER_EXTERNAL, pick_skill_candidate
+    a = _skill_md(tmp_path / "a", "dup", "A VERSION")
+    b = _skill_md(tmp_path / "b", "dup", "B VERSION")
+    forward = [_cand(TIER_EXTERNAL, tmp_path / "a", a, 0), _cand(TIER_EXTERNAL, tmp_path / "b", b, 1)]
+    assert pick_skill_candidate(forward)[0] == 0
+    reversed_ = [_cand(TIER_EXTERNAL, tmp_path / "b", b, 0), _cand(TIER_EXTERNAL, tmp_path / "a", a, 1)]
+    assert pick_skill_candidate(reversed_)[0] == 0
+
+
+def test_pick_skill_candidate_same_root_duplicate_stays_ambiguous(tmp_path):
+    from agent.skill_utils import TIER_EXTERNAL, pick_skill_candidate
+    root = tmp_path / "skills"
+    a = _skill_md(root, "cat-a/dup", "A VERSION")
+    b = _skill_md(root, "cat-b/dup", "B VERSION")
+    won, contenders = pick_skill_candidate([_cand(TIER_EXTERNAL, root, a), _cand(TIER_EXTERNAL, root, b)])
+    assert won is None and len(contenders) == 2
+
+
+def test_pick_skill_candidate_different_skills_without_an_order_stay_ambiguous(tmp_path):
+    from agent.skill_utils import TIER_EXTERNAL, pick_skill_candidate
+    a = _skill_md(tmp_path / "a", "dup", "A")
+    b = _skill_md(tmp_path / "b", "dup", "B")
+    won, _ = pick_skill_candidate([_cand(TIER_EXTERNAL, tmp_path / "a", a), _cand(TIER_EXTERNAL, tmp_path / "b", b)])
+    assert won is None
+
+
+def test_pick_skill_candidate_single_contender_still_wins(tmp_path):
+    from agent.skill_utils import TIER_EXTERNAL, pick_skill_candidate
+    a = _skill_md(tmp_path / "a", "only", "A")
+    assert pick_skill_candidate([_cand(TIER_EXTERNAL, tmp_path / "a", a)])[0] == 0
+
+
+def test_external_root_ordinal_follows_external_dirs_order(tmp_path, monkeypatch):
+    from agent import skill_utils
+    a, b, local = tmp_path / "a", tmp_path / "b", tmp_path / "local"
+    for d in (a, b, local):
+        d.mkdir()
+    monkeypatch.setattr(skill_utils, "get_external_skills_dirs", lambda: [a, b])
+    assert skill_utils.external_root_ordinal(a) == 0
+    assert skill_utils.external_root_ordinal(str(b)) == 1
+    assert skill_utils.external_root_ordinal(local) is None
+
+
+def test_dupes_archive_is_not_scanned_as_skills(tmp_path):
+    root = tmp_path / "skills"
+    _skill_md(root, "real", "REAL")
+    _skill_md(root / ".dupes" / "1797569336", "academy-guide", "OLD SNAPSHOT")
+    found = [p.relative_to(root).as_posix() for p in iter_skill_index_files(root, "SKILL.md")]
+    assert found == ["real/SKILL.md"]
+    assert is_excluded_skill_path(root / ".dupes" / "1797569336" / "academy-guide" / "SKILL.md")
+    assert not is_excluded_skill_path(root / "real" / "SKILL.md")
+
